@@ -44,19 +44,49 @@ setup_environment() {
     _has_pgo=false
 }
 
+# fingerprint of everything that determines the contents of the source
+# tree: the archives to unpack, the patches applied to them, and the
+# substitutions/pruning run on the result. it is stored in the
+# .downloaded.stamp file so a stale tree can be detected.
+_sources_fingerprint() {
+    {
+        cat "${_main_repo}/downloads.ini" \
+            "${_root_dir}/downloads.ini" \
+            "${_main_repo}/deps.ini" \
+            "${_main_repo}/chromium_version.txt" \
+            "${_main_repo}/pruning.list" \
+            "${_main_repo}/domain_regex.list" \
+            "${_main_repo}/domain_substitution.list" 2>/dev/null
+        find "${_main_repo}/patches" -type f -print0 2>/dev/null |
+            sort -z | xargs -0 -r sha256sum
+    } | sha256sum | cut -d' ' -f1
+}
+
 fetch_sources() {
     local use_clone="${1:-false}"
     local with_pgo="${2:-false}"
     local stamp="${_src_dir}/.downloaded.stamp"
+    local fingerprint
+    fingerprint="$(_sources_fingerprint)"
     _has_pgo=false
     if [ "$with_pgo" = true ] && [ "$_build_arch" = x64 ]; then
         _has_pgo=true
     fi
 
-    if [ -f "${stamp}" ]; then
+    if [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${fingerprint}" ]; then
         echo "Sources already present, skipping download/unpack"
         return 0
     fi
+
+    if [ -f "${stamp}" ]; then
+        # build inputs changed since this tree was prepared. the tree
+        # cannot be updated in place (unpacking over patched/renamed
+        # files leaves stale leftovers behind), so start from scratch;
+        # downloads themselves are reused from the download cache.
+        echo "Build inputs changed, re-preparing sources"
+        rm -rf "${_src_dir}"
+    fi
+    mkdir -p "${_src_dir}"
 
     if [ "$use_clone" = true ]; then
         "${_main_repo}/utils/clone.py" -o "${_src_dir}"
@@ -68,7 +98,7 @@ fetch_sources() {
     "${_main_repo}/utils/downloads.py" retrieve -i "${_main_repo}/deps.ini" -c "${_dl_cache}"
     "${_main_repo}/utils/downloads.py" unpack -i "${_main_repo}/deps.ini" -c "${_dl_cache}" "${_src_dir}"
 
-    touch "${stamp}"
+    echo "${fingerprint}" > "${stamp}"
 }
 
 apply_patches() {
@@ -99,13 +129,29 @@ helium_apply_translations() {
 }
 
 helium_version() {
-    if [ ! -f "${_src_dir}/.version.stamp" ]; then
-        python3 "$_main_repo/utils/helium_version.py" \
-            --tree "$_main_repo" \
-            --platform-tree "$_root_dir" \
-            --chromium-tree "$_src_dir"
-        touch "${_src_dir}/.version.stamp"
+    local version
+    version="$(python3 "$_main_repo/utils/helium_version.py" \
+        --tree "$_main_repo" \
+        --platform-tree "$_root_dir" \
+        --print)"
+
+    local stamp="${_src_dir}/.version.stamp"
+    if [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${version}" ]; then
+        return 0
     fi
+
+    # the injector refuses to run on a chrome/VERSION that already
+    # carries HELIUM entries; drop any previous ones so that a version
+    # change (e.g. a patch release bumping revision.txt) can be
+    # restamped in place instead of failing or keeping the old version
+    if [ -f "${_src_dir}/chrome/VERSION" ]; then
+        sed -i '/^HELIUM_/d' "${_src_dir}/chrome/VERSION"
+    fi
+    python3 "$_main_repo/utils/helium_version.py" \
+        --tree "$_main_repo" \
+        --platform-tree "$_root_dir" \
+        --chromium-tree "${_src_dir}"
+    echo "${version}" > "${stamp}"
 }
 
 helium_resources() {
